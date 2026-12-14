@@ -263,6 +263,109 @@ def test_sin_publicar_no_se_pregunta_a_aws(tmp_path, monkeypatch):
     assert fuentes == ["ecmwf"]
 
 
+def _cliente_que_falla(fuentes, fallos):
+    """Cliente de mentira: cada fuente lanza sus errores de `fallos` en orden y luego descarga."""
+    from pathlib import Path
+
+    class Cliente:
+        def __init__(self, source):
+            self.source = source
+
+        def retrieve(self, target, **kw):
+            fuentes.append(self.source)
+            pendientes = fallos.get(self.source, [])
+            if pendientes:
+                raise RuntimeError(pendientes.pop(0))
+            Path(target).write_bytes(b"GRIB" * 5000)
+
+    return Cliente
+
+
+def test_bajar_reintenta_el_portal_antes_de_ir_a_aws(tmp_path, monkeypatch):
+    # El 14/12/2026 el portal dio un «StopIteration» suelto y se pasó a AWS, que daba 503.
+    import sys
+    import types
+    fuentes = []
+    cliente = _cliente_que_falla(fuentes, {"ecmwf": ["generator raised StopIteration"]})
+    monkeypatch.setitem(sys.modules, "ecmwf.opendata", types.SimpleNamespace(Client=cliente))
+    monkeypatch.setattr(t, "CACHE", tmp_path)
+    monkeypatch.setattr(t, "ESPERA_ENTRE_INTENTOS", 0)
+    ruta = t.bajar(datetime(2026, 12, 14, 0), "pf_prueba", type="pf", param="mx2t3", step=[60])
+    assert fuentes == ["ecmwf", "ecmwf"]
+    assert ruta.exists() and not ruta.with_name(ruta.name + ".part").exists()
+
+
+def test_bajar_pasa_a_aws_si_el_portal_sigue_fallando(tmp_path, monkeypatch):
+    import sys
+    import types
+    fuentes = []
+    cliente = _cliente_que_falla(fuentes, {
+        "ecmwf": ["401 Client Error: Unauthorized"] * 2,
+        "aws": ["503 Server Error: Service Unavailable"],
+    })
+    monkeypatch.setitem(sys.modules, "ecmwf.opendata", types.SimpleNamespace(Client=cliente))
+    monkeypatch.setattr(t, "CACHE", tmp_path)
+    monkeypatch.setattr(t, "ESPERA_ENTRE_INTENTOS", 0)
+    ruta = t.bajar(datetime(2026, 12, 14, 0), "pf_prueba", type="pf", param="mx2t3", step=[60])
+    assert fuentes == ["ecmwf", "ecmwf", "aws", "aws"]
+    assert ruta.exists()
+
+
+def test_bajar_se_rinde_si_ninguna_fuente_responde(tmp_path, monkeypatch):
+    import sys
+    import types
+    fuentes = []
+    cliente = _cliente_que_falla(fuentes, {f: ["503 Server Error"] * 9 for f in t.FUENTES})
+    monkeypatch.setitem(sys.modules, "ecmwf.opendata", types.SimpleNamespace(Client=cliente))
+    monkeypatch.setattr(t, "CACHE", tmp_path)
+    monkeypatch.setattr(t, "ESPERA_ENTRE_INTENTOS", 0)
+    with pytest.raises(RuntimeError, match="503"):
+        t.bajar(datetime(2026, 12, 14, 0), "pf_prueba", type="pf", param="mx2t3", step=[60])
+    assert len(fuentes) == len(t.FUENTES) * t.INTENTOS_POR_FUENTE
+
+
+def test_no_existe_solo_con_un_404_de_verdad():
+    assert t.no_existe(RuntimeError("404 Client Error: Not Found for url: https://data.ecmwf.int/…"))
+    # El 4 de abril, la dirección lleva «404» y un 503 no es «no publicada».
+    assert not t.no_existe(RuntimeError(
+        "503 Server Error: Service Unavailable for url: https://data.ecmwf.int/forecasts/"
+        "20270404/00z/ifs/0p25/enfo/20270404000000-60h-enfo-ef.grib2"))
+    assert not t.no_existe(RuntimeError("generator raised StopIteration"))
+
+
+def test_pasada_publicada_solo_un_404_es_no_publicada():
+    run = datetime(2026, 12, 14, 0)
+
+    def con(codigos):
+        preguntadas = []
+
+        def estado(fuente, ruta):
+            preguntadas.append(fuente)
+            assert ruta.endswith("20261214000000-144h-enfo-ef.index")
+            return codigos.get(fuente)
+
+        return t.pasada_publicada(run, estado=estado), preguntadas
+
+    assert con({"ecmwf": 200}) == (True, ["ecmwf"])
+    # Un 404 del portal es «aún no está»: no se pregunta a las copias.
+    assert con({"ecmwf": 404, "aws": 200}) == (False, ["ecmwf"])
+    # Si el portal rechaza la consulta (el 401 del 14/12/2026), contesta la copia.
+    assert con({"ecmwf": 401, "aws": 200}) == (True, ["ecmwf", "aws"])
+    assert con({"ecmwf": 401, "aws": 404}) == (False, ["ecmwf", "aws"])
+    # Si nadie contesta claro, se intenta igual y ya lo dirá la descarga.
+    assert con({"ecmwf": 401, "aws": 503}) == (True, ["ecmwf", "aws"])
+    assert con({}) == (True, ["ecmwf", "aws"])
+
+
+def test_tope_de_reintentos_de_la_biblioteca():
+    client = pytest.importorskip("ecmwf.opendata.client")
+    t.limitar_reintentos()
+    assert client.download.keywords == {"maximum_retries": t.REINTENTOS_HTTP,
+                                        "retry_after": t.ESPERA_HTTP}
+    t.limitar_reintentos()     # una segunda vez no envuelve lo ya envuelto
+    assert client.download.func.__module__.startswith("multiurl")
+
+
 def test_indice_sin_cambios_no_se_reescribe(tmp_path):
     (tmp_path / "2026-11-21.json").write_text("{}")
     ruta = t.escribir_indice(tmp_path)

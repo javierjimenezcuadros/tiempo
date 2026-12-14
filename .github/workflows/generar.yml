@@ -36,7 +36,9 @@ concurrency:
 jobs:
   generar:
     runs-on: ubuntu-latest
-    timeout-minutes: 45          # seis días: ~1,4 GB de ECMWF por ejecución
+    # Seis días: ~1,4 GB de ECMWF por ejecución, unos 15 minutos. Con el portal
+    # lento (14/12/2026) la descarga entera habría necesitado unos 50.
+    timeout-minutes: 60
     steps:
       # Antes que nada (tarda segundos): que el secreto sea un token de Cloudflare
       # válido. Dice qué parece sin enseñarlo y quita espacios o saltos de línea

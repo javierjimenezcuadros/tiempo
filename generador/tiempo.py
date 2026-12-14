@@ -60,8 +60,27 @@ LLUVIA_MIN = 1.0        # mm en el día: a partir de aquí, «llueve»
 LLUVIA_FUERTE = 10.0    # mm en el día
 LLUVIA_FRANJA = 0.2     # mm en 3 h: a partir de aquí, esa franja «llueve»
 
-# Fuentes de ECMWF Open Data, por orden: el portal y, si falla, la copia en AWS.
-FUENTES = [f for f in (os.environ.get("TIEMPO_FUENTE", "ecmwf"), "aws") if f]
+# Fuentes de ECMWF Open Data, por orden: el portal y, si falla, su copia en AWS
+# (las mismas direcciones que usa ecmwf-opendata). Aquí los campos se bajan
+# pidiendo muchos trozos de cada archivo a la vez, y las copias lo llevan mal:
+# AWS contesta a menudo «503 SlowDown» (comprobado el 14/12/2026, también desde
+# fuera de GitHub), así que es un último recurso; Google Cloud no lo acepta
+# (400) y no se usa. Lo que de verdad protege es reintentar el portal.
+URL_FUENTE = {
+    "ecmwf": "https://data.ecmwf.int/forecasts",
+    "aws": "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
+}
+FUENTES = list(dict.fromkeys(
+    f for f in (os.environ.get("TIEMPO_FUENTE", "ecmwf"), "aws") if f))
+
+# Cuánto se insiste con cada archivo. El 14/12/2026 el portal falló un momento
+# («StopIteration» y después «401 Unauthorized» durante una hora) y AWS daba
+# «503»: la biblioteca de descarga (multiurl) reintentaba cada 2 minutos hasta
+# 500 veces y GitHub cortó la tarea dos veces a los 45 minutos sin publicar nada.
+INTENTOS_POR_FUENTE = 2      # se vuelve a probar la misma fuente antes de pasar a otra
+ESPERA_ENTRE_INTENTOS = 30   # s
+REINTENTOS_HTTP = 3          # los de multiurl dentro de cada intento (antes, 500)
+ESPERA_HTTP = 20             # s entre ellos (antes, 120)
 
 _DIAS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
 _MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
@@ -133,22 +152,41 @@ def ultima_pasada(ahora: datetime | None = None) -> datetime:
     return base.replace(hour=12 if base.hour >= 12 else 0)
 
 
-def pasada_publicada(run: datetime) -> bool:
+def estado_en(fuente: str, ruta: str) -> int | None:
+    """Código HTTP de `ruta` en una fuente (HEAD, sin descargar), o None sin conexión."""
+    import requests
+
+    if fuente not in URL_FUENTE:
+        return None
+    try:
+        return requests.head(f"{URL_FUENTE[fuente]}/{ruta}", timeout=20).status_code
+    except Exception as e:     # noqa: BLE001
+        logger.warning(f"{fuente}: no se pudo consultar ({e})")
+        return None
+
+
+def pasada_publicada(run: datetime, estado=None) -> bool:
     """¿Ha publicado ECMWF la pasada `run` hasta el paso 144 del ensemble? (0,3 s)
 
     Pregunta por el índice del último paso que usa el módulo en el ensemble, que
-    es lo último en salir, sin descargar nada. Si la consulta falla por la red,
-    la da por publicada y ya lo dirá la descarga.
+    es lo último en salir, sin descargar nada. Solo un 404 quiere decir «aún no
+    está». Si el portal rechaza la consulta o no contesta (el 14/12/2026 dio
+    «401» a GitHub durante una hora), pregunta a la copia de AWS; si nadie
+    contesta claro, la da por publicada y ya lo dirá la descarga.
     """
-    import requests
-
-    url = (f"https://data.ecmwf.int/forecasts/{run:%Y%m%d}/{run:%H}z/ifs/0p25/enfo/"
-           f"{run:%Y%m%d%H}0000-{PASO_MAX}h-enfo-ef.index")
-    try:
-        return requests.head(url, timeout=20).status_code == 200
-    except Exception as e:     # noqa: BLE001
-        logger.warning(f"No se pudo consultar la pasada {run:%d/%m %H} UTC ({e}); se intenta igual")
-        return True
+    estado = estado or estado_en
+    ruta = (f"{run:%Y%m%d}/{run:%H}z/ifs/0p25/enfo/"
+            f"{run:%Y%m%d%H}0000-{PASO_MAX}h-enfo-ef.index")
+    for fuente in FUENTES:
+        codigo = estado(fuente, ruta)
+        if codigo == 200:
+            return True
+        if codigo == 404:
+            return False
+        logger.warning(f"{fuente} responde {codigo or 'nada'} al preguntar por la pasada "
+                       f"{run:%d/%m %H} UTC; se pregunta a la siguiente fuente")
+    logger.warning(f"Ninguna fuente confirma la pasada {run:%d/%m %H} UTC; se intenta igual")
+    return True
 
 
 def ultima_pasada_publicada(ahora: datetime | None = None, publicada=None) -> datetime:
@@ -258,26 +296,67 @@ def bajar(run: datetime, nombre: str, **campos) -> Path:
     peticion = {"date": run.strftime("%Y%m%d"), "time": run.hour, **campos, "target": str(parcial)}
     if peticion.get("type") == "pf":
         peticion["stream"] = "enfo"
+    from time import sleep
+
     from ecmwf.opendata import Client
 
+    limitar_reintentos()
     error = None
     for fuente in FUENTES:
-        try:
-            logger.info(f"Descargando {nombre} (pasada {run:%d/%m %H} UTC, {fuente})…")
-            Client(source=fuente).retrieve(**peticion)
-            parcial.rename(destino)
-            return destino
-        except Exception as e:     # noqa: BLE001 — se prueba la siguiente fuente
-            parcial.unlink(missing_ok=True)
-            error = e
-            if "404" in str(e):
-                # ECMWF dice que no existe (aún no está publicada): la copia de
-                # AWS no la tendrá antes, y preguntarle se quedó una vez 24
-                # minutos colgado antes de decir lo mismo.
-                logger.warning(f"{fuente}: no publicado ({e})")
-                break
-            logger.warning(f"{fuente}: {e}")
+        for intento in range(1, INTENTOS_POR_FUENTE + 1):
+            try:
+                otra = "" if intento == 1 else f", intento {intento}"
+                logger.info(f"Descargando {nombre} (pasada {run:%d/%m %H} UTC, {fuente}{otra})…")
+                Client(source=fuente).retrieve(**peticion)
+                parcial.rename(destino)
+                return destino
+            except Exception as e:     # noqa: BLE001 — se reintenta o se prueba otra fuente
+                parcial.unlink(missing_ok=True)
+                error = e
+                if no_existe(e):
+                    # Dice que no existe (aún no está publicada): la copia de
+                    # AWS no la tendrá antes, y preguntarle se quedó una vez 24
+                    # minutos colgado antes de decir lo mismo.
+                    logger.warning(f"{fuente}: no publicado ({e})")
+                    raise RuntimeError(f"No se pudo descargar {nombre}: {e}") from e
+                logger.warning(f"{fuente}: {e}")
+                if intento < INTENTOS_POR_FUENTE:
+                    sleep(ESPERA_ENTRE_INTENTOS)
     raise RuntimeError(f"No se pudo descargar {nombre}: {error}")
+
+
+def no_existe(e: Exception) -> bool:
+    """¿Es un error 404 («no existe»)? No basta con que «404» salga en el texto:
+    también sale en las direcciones de algunas fechas (20270404…)."""
+    import re
+
+    if getattr(getattr(e, "response", None), "status_code", None) == 404:
+        return True
+    return re.search(r"(?<!\d)404 Client Error", str(e)) is not None
+
+
+def limitar_reintentos() -> None:
+    """Pone tope a los reintentos de ecmwf-opendata (los hace con multiurl).
+
+    De serie, ante un «503» o un corte de conexión, multiurl reintenta cada 120 s
+    hasta 500 veces, y ecmwf-opendata no deja cambiarlo: se sustituyen sus
+    `download` y `robust` por los mismos con REINTENTOS_HTTP y ESPERA_HTTP. Así
+    un fallo se nota en un minuto y bajar() prueba otra vez u otra fuente.
+    """
+    import functools
+
+    try:
+        import multiurl
+        from ecmwf.opendata import client
+    except ImportError:        # en las pruebas, con un cliente de mentira
+        return
+    if getattr(client, "_tope_de_reintentos", False):
+        return
+    client.download = functools.partial(
+        multiurl.download, maximum_retries=REINTENTOS_HTTP, retry_after=ESPERA_HTTP)
+    client.robust = lambda call, *a, **kw: multiurl.robust(
+        call, maximum_tries=REINTENTOS_HTTP, retry_after=ESPERA_HTTP)
+    client._tope_de_reintentos = True
 
 
 def leer(path: Path, var: str):
