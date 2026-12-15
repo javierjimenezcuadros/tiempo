@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import shutil
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -81,6 +82,13 @@ INTENTOS_POR_FUENTE = 2      # se vuelve a probar la misma fuente antes de pasar
 ESPERA_ENTRE_INTENTOS = 30   # s
 REINTENTOS_HTTP = 3          # los de multiurl dentro de cada intento (antes, 500)
 ESPERA_HTTP = 20             # s entre ellos (antes, 120)
+SIN_RESPUESTA = 60           # s sin recibir nada: se da la conexión por cortada
+
+# Cuántos archivos se bajan a la vez. ECMWF limita cada conexión (a unos 2,5 MB/s
+# el 15/12/2026, y a menudo a la mitad), pero no su suma: medido en GitHub, 1, 2,
+# 3 y 6 a la vez dieron 2,5, 4,6, 7,4 y 13 MB/s. No se sube de tres porque el
+# portal es gratuito y tiene 500 conexiones para todo el mundo.
+A_LA_VEZ = 3
 
 _DIAS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
 _MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
@@ -296,7 +304,7 @@ def bajar(run: datetime, nombre: str, **campos) -> Path:
     peticion = {"date": run.strftime("%Y%m%d"), "time": run.hour, **campos, "target": str(parcial)}
     if peticion.get("type") == "pf":
         peticion["stream"] = "enfo"
-    from time import sleep
+    from time import monotonic, sleep
 
     from ecmwf.opendata import Client
 
@@ -307,8 +315,11 @@ def bajar(run: datetime, nombre: str, **campos) -> Path:
             try:
                 otra = "" if intento == 1 else f", intento {intento}"
                 logger.info(f"Descargando {nombre} (pasada {run:%d/%m %H} UTC, {fuente}{otra})…")
+                inicio = monotonic()
                 Client(source=fuente).retrieve(**peticion)
                 parcial.rename(destino)
+                mb, seg = destino.stat().st_size / 1e6, max(monotonic() - inicio, 0.1)
+                logger.info(f"  {nombre}: {mb:.0f} MB en {seg:.0f} s ({mb / seg:.1f} MB/s)")
                 return destino
             except Exception as e:     # noqa: BLE001 — se reintenta o se prueba otra fuente
                 parcial.unlink(missing_ok=True)
@@ -341,7 +352,8 @@ def limitar_reintentos() -> None:
     De serie, ante un «503» o un corte de conexión, multiurl reintenta cada 120 s
     hasta 500 veces, y ecmwf-opendata no deja cambiarlo: se sustituyen sus
     `download` y `robust` por los mismos con REINTENTOS_HTTP y ESPERA_HTTP. Así
-    un fallo se nota en un minuto y bajar() prueba otra vez u otra fuente.
+    un fallo se nota en un minuto y bajar() prueba otra vez u otra fuente. De
+    serie tampoco hay límite de espera si el servidor se calla: SIN_RESPUESTA.
     """
     import functools
 
@@ -353,9 +365,11 @@ def limitar_reintentos() -> None:
     if getattr(client, "_tope_de_reintentos", False):
         return
     client.download = functools.partial(
-        multiurl.download, maximum_retries=REINTENTOS_HTTP, retry_after=ESPERA_HTTP)
+        multiurl.download, maximum_retries=REINTENTOS_HTTP, retry_after=ESPERA_HTTP,
+        timeout=SIN_RESPUESTA)
     client.robust = lambda call, *a, **kw: multiurl.robust(
-        call, maximum_tries=REINTENTOS_HTTP, retry_after=ESPERA_HTTP)
+        functools.partial(call, timeout=SIN_RESPUESTA),
+        maximum_tries=REINTENTOS_HTTP, retry_after=ESPERA_HTTP)
     client._tope_de_reintentos = True
 
 
@@ -399,10 +413,45 @@ class Prevision:
     horas_mm: np.ndarray        # (n_instantes, n_ciudades); NaN si no se sabe
 
 
-def _gr(run: datetime, tipo: str, param: str, pasos: list[int], var: str):
-    """Descarga (o reutiliza) y lee `param` en esos pasos; el nombre lleva los pasos."""
+def _campo(run: datetime, tipo: str, param: str, pasos: list[int]) -> Path:
+    """Descarga (o reutiliza) `param` en esos pasos; el nombre lleva los pasos."""
     nombre = f"{tipo}_{param}_{pasos[0]:03d}-{pasos[-1]:03d}-n{len(pasos)}"
-    return leer(bajar(run, nombre, type=tipo, param=param, step=pasos), var)
+    return bajar(run, nombre, type=tipo, param=param, step=pasos)
+
+
+def _gr(run: datetime, tipo: str, param: str, pasos: list[int], var: str):
+    """Descarga (o reutiliza) y lee `param` en esos pasos."""
+    return leer(_campo(run, tipo, param, pasos), var)
+
+
+def campos_del_dia(run: datetime, dia: date, con_ensemble: bool = True) -> list[tuple]:
+    """Lo que piden determinista() y ensemble() para ese día: (tipo, param, pasos)."""
+    v = ventana(run, dia)
+    tp = [s for s in v.tp if s > 0]
+    campos = [("fc", "mx2t3", v.extremos), ("fc", "mn2t3", v.extremos),
+              ("fc", "tp", tp), ("fc", "2t", v.instantes)]
+    if con_ensemble:
+        campos += [("pf", "mx2t3", v.ens_max), ("pf", "mn2t3", v.ens_min), ("pf", "tp", tp)]
+    return campos
+
+
+def precargar(run: datetime, dias: list[date], con_ensemble: bool = True) -> None:
+    """Baja a la caché lo de todos esos días, A_LA_VEZ archivos a la vez.
+
+    Solo adelanta trabajo: determinista() y ensemble() encuentran después los
+    archivos en la caché. Si uno falla, deja de pedir más y no da error; lo que
+    falte lo piden ellos de uno en uno, y deciden qué hacer si sigue fallando.
+    """
+    campos = [c for d in dias for c in campos_del_dia(run, d, con_ensemble)]
+    limitar_reintentos()           # antes de abrir los hilos
+    with ThreadPoolExecutor(A_LA_VEZ) as hilos:
+        tareas = [hilos.submit(_campo, run, *c) for c in campos]
+        for tarea in as_completed(tareas):
+            if tarea.cancelled() or tarea.exception() is None:
+                continue
+            logger.warning(f"Se deja de descargar a la vez: {tarea.exception()}")
+            hilos.shutdown(wait=False, cancel_futures=True)
+            break
 
 
 def determinista(run: datetime, dia: date, celdas: list, nodos: list) -> Prevision:
@@ -724,6 +773,33 @@ def pasada_de(destino: Path) -> datetime | None:
         return None
 
 
+def dias_cubiertos(run: datetime, primer: date, n_dias: int = DIAS_EMISION) -> list[date]:
+    """Los días seguidos desde `primer` que cubre la pasada (hasta el paso 144)."""
+    dias = []
+    for k in range(n_dias):
+        d = primer + timedelta(days=k)
+        try:
+            ventana(run, d)
+        except ValueError:
+            break
+        dias.append(d)
+    return dias
+
+
+def esta_entera(destino: Path, con_ensemble: bool = True, n_dias: int = DIAS_EMISION) -> bool:
+    """¿Tiene la emisión escrita todos los días que da su pasada, y con ensemble?
+
+    Una descarga que falla a medias puede dejarla corta o sin probabilidades;
+    entonces hay que volver a intentarlo aunque la pasada sea la misma.
+    """
+    doc = json.loads(destino.read_text(encoding="utf-8"))
+    if "dias" not in doc:          # las primeras (versión 1) solo tenían un día
+        return True
+    run, primer = pasada_de(destino), date.fromisoformat(doc["fecha"])
+    return (len(doc["dias"]) >= len(dias_cubiertos(run, primer, n_dias))
+            and (not con_ensemble or all(d.get("con_ensemble") for d in doc["dias"])))
+
+
 def generar_emision(primer: date, pasada: datetime | None = None, salida: Path = DATOS,
                     con_ensemble: bool = True, n_dias: int = DIAS_EMISION,
                     forzar: bool = False, publicada=None) -> Path:
@@ -732,7 +808,12 @@ def generar_emision(primer: date, pasada: datetime | None = None, salida: Path =
     Usa la pasada publicada más reciente que cubra `primer` y llega hasta donde
     esa pasada dé datos cada 3 h (seis días con la de las 00, cinco con la de
     las 12). Si ya hay una emisión de esa fecha con esa pasada o con una más
-    nueva, no hace nada (salvo con forzar): así se puede mirar a menudo.
+    nueva, no hace nada (salvo con forzar): así se puede mirar a menudo. Si la
+    que hay se quedó a medias, se rehace.
+
+    Raises:
+        RuntimeError si no hay datos, o si faltan días o ensemble y la emisión
+        que ya estaba sí está entera: vale más la anterior que una a medias.
     """
     destino = salida / f"{primer:%Y-%m-%d}.json"
     if pasada:
@@ -746,7 +827,9 @@ def generar_emision(primer: date, pasada: datetime | None = None, salida: Path =
     carpeta_zonas = salida / f"{primer:%Y-%m-%d}" / "z"
     previa = pasada_de(destino)
     completa = not zonas or carpeta_zonas.is_dir()
-    if not forzar and completa and previa is not None and previa >= candidatas[0]:
+    previa_entera = previa is not None and esta_entera(destino, con_ensemble, n_dias)
+    if not forzar and completa and previa is not None and (
+            previa > candidatas[0] or (previa == candidatas[0] and previa_entera)):
         logger.info(f"{destino.name}: ya está con la pasada de las {previa:%H} UTC del "
                     f"{previa:%d/%m}; no hay nada nuevo")
         return destino
@@ -764,13 +847,10 @@ def generar_emision(primer: date, pasada: datetime | None = None, salida: Path =
     else:
         raise RuntimeError(f"No hay ninguna pasada disponible para el {primer:%d/%m}: {error}")
 
+    cubiertos = dias_cubiertos(run, primer, n_dias)
+    precargar(run, cubiertos, con_ensemble)
     dias, celdas_dias, horas_dias = [], [], []
-    for k in range(n_dias):
-        d = primer + timedelta(days=k)
-        try:
-            ventana(run, d)
-        except ValueError:
-            break                  # más allá del paso 144
+    for k, d in enumerate(cubiertos):
         try:
             prev = primera if k == 0 else determinista(run, d, celdas, nodos)
         except Exception as e:     # noqa: BLE001 — se publica lo que haya
@@ -785,6 +865,10 @@ def generar_emision(primer: date, pasada: datetime | None = None, salida: Path =
             for j, z in enumerate(zonas)])
         horas_dias.append(prev.horas)
         logger.info(f"  {d}: {dias[-1]['titular']}")
+    a_medias = len(dias) < len(cubiertos) or (con_ensemble and not all(d["con_ensemble"] for d in dias))
+    if a_medias and previa_entera:
+        raise RuntimeError(f"la pasada de las {run:%H} UTC del {run:%d/%m} se ha bajado a medias; "
+                           f"se deja la emisión de las {previa:%H} UTC del {previa:%d/%m}")
     doc = emision(primer, run, dias)
     salida.mkdir(parents=True, exist_ok=True)
     if zonas:

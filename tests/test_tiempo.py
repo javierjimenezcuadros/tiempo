@@ -8,6 +8,15 @@ import pytest
 from generador import tiempo as t
 
 
+@pytest.fixture(autouse=True)
+def _sin_red(monkeypatch):
+    """Ninguna prueba descarga nada: la que quiera probar precargar() usa la original."""
+    monkeypatch.setattr(t, "precargar", lambda *a, **kw: None)
+
+
+PRECARGAR = t.precargar
+
+
 # --- Ventana de pasos -------------------------------------------------------
 
 def test_ventana_manana_con_la_pasada_de_las_00():
@@ -360,8 +369,10 @@ def test_pasada_publicada_solo_un_404_es_no_publicada():
 def test_tope_de_reintentos_de_la_biblioteca():
     client = pytest.importorskip("ecmwf.opendata.client")
     t.limitar_reintentos()
-    assert client.download.keywords == {"maximum_retries": t.REINTENTOS_HTTP,
-                                        "retry_after": t.ESPERA_HTTP}
+    ajustes = client.download.keywords
+    assert ajustes["maximum_retries"] == t.REINTENTOS_HTTP
+    assert ajustes["retry_after"] == t.ESPERA_HTTP
+    assert ajustes["timeout"] == t.SIN_RESPUESTA
     t.limitar_reintentos()     # una segunda vez no envuelve lo ya envuelto
     assert client.download.func.__module__.startswith("multiurl")
 
@@ -455,3 +466,108 @@ def test_podar_zonas(tmp_path):
     t.podar_zonas(tmp_path, hoy=date(2026, 11, 23))
     assert not (tmp_path / "2026-11-01").exists() and (tmp_path / "2026-11-20").exists()
     assert (tmp_path / "2026-11-01.json").exists()     # la emisión se queda siempre
+
+
+# --- Varias descargas a la vez ------------------------------------------------
+
+def test_precargar_pide_lo_mismo_que_se_lee_despues(monkeypatch):
+    """Si determinista() o ensemble() piden algo más, se bajaría de uno en uno sin avisar."""
+    run, dia = datetime(2026, 12, 15, 0), date(2026, 12, 17)
+    leidos = []
+
+    def gr(run, tipo, param, pasos, var):
+        leidos.append((tipo, param, pasos))
+        forma = (50, len(pasos), 3, 3) if tipo == "pf" else (len(pasos), 3, 3)
+        return np.zeros(forma), pasos, np.array([41.0, 40.5, 40.0]), np.array([-4.0, -3.5, -3.0])
+
+    monkeypatch.setattr(t, "_gr", gr)
+    t.determinista(run, dia, [[40.5, -3.5]], [[40.5, -3.5]])
+    assert t.ensemble(run, dia, [[40.5, -3.5]]) is not None
+    assert leidos == t.campos_del_dia(run, dia)
+    assert all(c[0] == "fc" for c in t.campos_del_dia(run, dia, con_ensemble=False))
+
+
+def test_precargar_baja_todo_sin_pasarse_de_tres_a_la_vez(monkeypatch):
+    import threading
+    import time
+    candado, ahora, maximo, hechos = threading.Lock(), [0], [0], []
+
+    def campo(run, tipo, param, pasos):
+        with candado:
+            ahora[0] += 1
+            maximo[0] = max(maximo[0], ahora[0])
+        time.sleep(0.01)
+        with candado:
+            ahora[0] -= 1
+            hechos.append((tipo, param, tuple(pasos)))
+
+    monkeypatch.setattr(t, "_campo", campo)
+    run = datetime(2026, 12, 15, 0)
+    dias = t.dias_cubiertos(run, date(2026, 12, 15))
+    PRECARGAR(run, dias)
+    assert len(dias) == 6 and len(hechos) == len(set(hechos)) == 42
+    assert maximo[0] == t.A_LA_VEZ
+
+
+def test_precargar_se_detiene_al_primer_fallo_sin_dar_error(monkeypatch):
+    import time
+    pedidos = []
+
+    def campo(run, tipo, param, pasos):
+        pedidos.append(param)
+        time.sleep(0.01)
+        raise RuntimeError("401 Client Error: Unauthorized")
+
+    monkeypatch.setattr(t, "_campo", campo)
+    run = datetime(2026, 12, 15, 0)
+    PRECARGAR(run, t.dias_cubiertos(run, date(2026, 12, 15)))
+    assert len(pedidos) < 12           # y no los 42
+
+
+# --- Emisiones a medias -------------------------------------------------------
+
+def _preparar_emision(monkeypatch, falla_desde=None, sin_ensemble=()):
+    def determinista(run, d, celdas, nodos):
+        if falla_desde and d >= falla_desde:
+            raise RuntimeError("401 Client Error: Unauthorized")
+        return _prevision(run)
+
+    n = len(CIUDADES_PRUEBA)
+    monkeypatch.setattr(t, "cargar_tablas", lambda: (CIUDADES_PRUEBA, [[40.5, -3.75], [28.0, -15.75]], []))
+    monkeypatch.setattr(t, "determinista", determinista)
+    monkeypatch.setattr(t, "ensemble", lambda run, d, nodos: None if d in sin_ensemble else {
+        "max": np.full((50, n), 13.0), "min": np.full((50, n), 5.0), "lluvia": np.zeros((50, n)),
+        "franjas": np.zeros((50, len(_prevision(run).horas), n))})
+
+
+def _leer(ruta):
+    import json
+    return json.loads(ruta.read_text(encoding="utf-8"))
+
+
+def test_una_emision_a_medias_se_completa_en_la_siguiente(tmp_path, monkeypatch):
+    run, dia = datetime(2026, 11, 20, 0), date(2026, 11, 20)
+    # Se corta en el cuarto día y no había nada antes: se publica lo que hay.
+    _preparar_emision(monkeypatch, falla_desde=date(2026, 11, 23))
+    ruta = t.generar_emision(dia, run, salida=tmp_path)
+    assert len(_leer(ruta)["dias"]) == 3 and not t.esta_entera(ruta)
+    # A la hora siguiente, con la misma pasada, se completa.
+    _preparar_emision(monkeypatch)
+    t.generar_emision(dia, run, salida=tmp_path)
+    assert len(_leer(ruta)["dias"]) == 6 and t.esta_entera(ruta)
+    # Y ya entera, no se vuelve a descargar.
+    monkeypatch.setattr(t, "determinista", lambda *a: pytest.fail("no debía descargar nada"))
+    t.generar_emision(dia, run, salida=tmp_path)
+
+
+@pytest.mark.parametrize("fallo", [{"falla_desde": date(2026, 11, 23)},
+                                   {"sin_ensemble": (date(2026, 11, 24),)}])
+def test_una_emision_a_medias_no_pisa_una_entera(tmp_path, monkeypatch, fallo):
+    dia = date(2026, 11, 21)
+    _preparar_emision(monkeypatch)
+    ruta = t.generar_emision(dia, datetime(2026, 11, 20, 12), salida=tmp_path)
+    antes = ruta.read_text(encoding="utf-8")
+    _preparar_emision(monkeypatch, **fallo)
+    with pytest.raises(RuntimeError, match="a medias"):
+        t.generar_emision(dia, datetime(2026, 11, 21, 0), salida=tmp_path)
+    assert ruta.read_text(encoding="utf-8") == antes
